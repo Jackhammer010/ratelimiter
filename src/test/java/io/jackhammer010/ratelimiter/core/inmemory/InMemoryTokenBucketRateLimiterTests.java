@@ -30,11 +30,14 @@ class InMemoryTokenBucketRateLimiterTests {
 		BucketPolicy policy = new BucketPolicy(2, 1, Duration.ofSeconds(1));
 
 		assertTrue(limiter.tryConsume(new RateLimitRequest("client", policy, 1)).allowed());
-		assertEquals(0, limiter.tryConsume(new RateLimitRequest("client", policy, 1)).remainingTokens());
+		RateLimitDecision second = limiter.tryConsume(new RateLimitRequest("client", policy, 1));
+		assertEquals(0, second.remainingTokens());
+		assertEquals(Duration.ofSeconds(2), second.resetAfter());
 
 		RateLimitDecision denied = limiter.tryConsume(new RateLimitRequest("client", policy, 1));
 		assertFalse(denied.allowed());
 		assertEquals(Duration.ofSeconds(1), denied.retryAfter());
+		assertEquals(Duration.ofSeconds(2), denied.resetAfter());
 	}
 
 	@Test

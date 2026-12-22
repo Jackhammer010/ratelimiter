@@ -43,6 +43,11 @@ else
     end
 end
 
+local reset_after_us = math.ceil((capacity - tokens) * refill_period_us / refill_tokens)
+if reset_after_us < 1 then
+    reset_after_us = 1
+end
+
 redis.call('HSET', key,
     'tokens', string.format('%.17g', tokens),
     'last_sec', string.format('%.0f', last_sec),
@@ -52,3 +57,4 @@ redis.call('PEXPIRE', key, ttl_ms)
 
 return tostring(allowed) .. ':' .. string.format('%.0f', math.floor(tokens))
     .. ':' .. string.format('%.0f', retry_after_us)
+    .. ':' .. string.format('%.0f', reset_after_us)

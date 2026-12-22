@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: ratelimiter
+  data:
+    redis:
+      timeout: 250ms
+
+rate-limiter:
+  failure-mode: fail-closed
+  rules:
+    - id: demo-read
+      methods: [GET]
+      path: /api/demo
+      bucket:
+        capacity: 2
+        refill:
+          tokens: 2
+          period: 1m
+    - id: catch-all
+      path: /**
+      bucket:
+        capacity: 100
+        refill:
+          tokens: 100
+          period: 1m

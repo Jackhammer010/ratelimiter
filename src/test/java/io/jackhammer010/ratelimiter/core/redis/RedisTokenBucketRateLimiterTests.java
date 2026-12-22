@@ -64,12 +64,16 @@ class RedisTokenBucketRateLimiterTests {
 		RateLimitDecision second = limiter.tryConsume(request);
 		assertTrue(second.allowed());
 		assertEquals(0, second.remainingTokens());
+		assertTrue(second.resetAfter().compareTo(Duration.ZERO) > 0);
+		assertTrue(second.resetAfter().compareTo(Duration.ofSeconds(2)) <= 0);
 
 		RateLimitDecision denied = limiter.tryConsume(request);
 		assertFalse(denied.allowed());
 		assertTrue(denied.retryAfter().compareTo(Duration.ZERO) > 0);
 		assertTrue(denied.retryAfter().compareTo(Duration.ofSeconds(1)) <= 0);
 		assertEquals(0, denied.remainingTokens());
+		assertTrue(denied.resetAfter().compareTo(Duration.ZERO) > 0);
+		assertTrue(denied.resetAfter().compareTo(Duration.ofSeconds(2)) <= 0);
 	}
 
 	@Test

@@ -60,14 +60,22 @@ public final class InMemoryTokenBucketRateLimiter implements RateLimiter {
 
 			if (tokens >= request.cost()) {
 				tokens -= request.cost();
-				return new RateLimitDecision(true, (long) Math.floor(tokens), Duration.ZERO);
+				return new RateLimitDecision(true, (long) Math.floor(tokens), Duration.ZERO,
+						durationUntilTokens(policy.capacity() - tokens));
 			}
 
 			double missingTokens = request.cost() - tokens;
-			double waitNanos = missingTokens * refillPeriodNanos / policy.refillTokens();
-			long roundedWaitNanos = waitNanos >= Long.MAX_VALUE ? Long.MAX_VALUE : (long) Math.ceil(waitNanos);
+			Duration retryAfter = durationUntilTokens(missingTokens);
 			return new RateLimitDecision(false, (long) Math.floor(tokens),
-					Duration.ofNanos(Math.max(1, roundedWaitNanos)));
+					retryAfter, durationUntilTokens(policy.capacity() - tokens));
+		}
+
+		private Duration durationUntilTokens(double tokenCount) {
+			double waitNanos = tokenCount * refillPeriodNanos / policy.refillTokens();
+			if (!Double.isFinite(waitNanos) || waitNanos >= Long.MAX_VALUE) {
+				return Duration.ofNanos(Long.MAX_VALUE);
+			}
+			return Duration.ofNanos(Math.max(1, (long) Math.ceil(waitNanos)));
 		}
 	}
 }

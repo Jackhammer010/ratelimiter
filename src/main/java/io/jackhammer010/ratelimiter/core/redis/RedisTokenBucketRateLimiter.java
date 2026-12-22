@@ -22,7 +22,6 @@ import io.jackhammer010.ratelimiter.core.RateLimiter;
 public final class RedisTokenBucketRateLimiter implements RateLimiter {
 
 	private static final long NANOS_PER_MICRO = 1_000;
-	private static final long NANOS_PER_MILLI = 1_000_000;
 	private static final long MICROS_PER_MILLI = 1_000;
 	private static final long MICROS_PER_SECOND = 1_000_000;
 	private static final long TTL_SAFETY_MARGIN_MILLIS = 1_000;
@@ -62,7 +61,7 @@ public final class RedisTokenBucketRateLimiter implements RateLimiter {
 		}
 
 		String[] fields = response.split(":", -1);
-		if (fields.length != 3) {
+		if (fields.length != 4) {
 			throw new IllegalStateException("Redis token bucket script returned an invalid result");
 		}
 
@@ -74,11 +73,14 @@ public final class RedisTokenBucketRateLimiter implements RateLimiter {
 			};
 			long remainingTokens = Long.parseLong(fields[1]);
 			long retryAfterMicros = Long.parseLong(fields[2]);
+			long resetAfterMicros = Long.parseLong(fields[3]);
 			Duration retryAfter = allowed
 					? Duration.ZERO
 					: Duration.ofSeconds(retryAfterMicros / MICROS_PER_SECOND,
 							(retryAfterMicros % MICROS_PER_SECOND) * NANOS_PER_MICRO);
-			return new RateLimitDecision(allowed, remainingTokens, retryAfter);
+			Duration resetAfter = Duration.ofSeconds(resetAfterMicros / MICROS_PER_SECOND,
+					(resetAfterMicros % MICROS_PER_SECOND) * NANOS_PER_MICRO);
+			return new RateLimitDecision(allowed, remainingTokens, retryAfter, resetAfter);
 		}
 		catch (NumberFormatException exception) {
 			throw new IllegalStateException("Redis token bucket script returned an invalid result", exception);
