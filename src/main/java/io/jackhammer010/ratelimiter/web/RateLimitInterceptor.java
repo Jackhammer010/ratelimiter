@@ -15,6 +15,8 @@ import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.servlet.HandlerInterceptor;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.jackhammer010.ratelimiter.core.RateLimitDecision;
 import io.jackhammer010.ratelimiter.core.RateLimitRequest;
 import io.jackhammer010.ratelimiter.core.RateLimiter;
@@ -28,16 +30,19 @@ public final class RateLimitInterceptor implements HandlerInterceptor {
 	private final RateLimitRuleRegistry ruleRegistry;
 	private final KeyResolver keyResolver;
 	private final RateLimiterProperties properties;
+	private final RateLimiterMetrics metrics;
 
 	public RateLimitInterceptor(
 			RateLimiter rateLimiter,
 			RateLimitRuleRegistry ruleRegistry,
 			KeyResolver keyResolver,
-			RateLimiterProperties properties) {
+			RateLimiterProperties properties,
+			MeterRegistry meterRegistry) {
 		this.rateLimiter = rateLimiter;
 		this.ruleRegistry = ruleRegistry;
 		this.keyResolver = keyResolver;
 		this.properties = properties;
+		this.metrics = new RateLimiterMetrics(meterRegistry);
 	}
 
 	@Override
@@ -47,17 +52,24 @@ public final class RateLimitInterceptor implements HandlerInterceptor {
 				.orElseThrow(() -> new IllegalStateException("No rate-limit rule matched the request"));
 		String clientKey = keyResolver.resolve(request);
 		RateLimitDecision decision;
+		String outcome = "error";
+		Timer.Sample sample = metrics.startCheck();
 		try {
 			decision = rateLimiter.tryConsume(new RateLimitRequest(
 					rule.id() + ":" + clientKey, rule.policy(), rule.cost()));
+			outcome = decision.allowed() ? "allowed" : "denied";
 		}
 		catch (RedisConnectionFailureException | QueryTimeoutException exception) {
+			metrics.recordBackendFailure(rule.id(), exception, properties.failureMode());
 			LOGGER.warn("Rate-limit backend unavailable for rule '{}'", rule.id(), exception);
 			if (properties.failureMode() == RateLimiterProperties.FailureMode.FAIL_OPEN) {
 				return true;
 			}
 			return writeProblem(response, HttpStatus.SERVICE_UNAVAILABLE,
 					"Service Unavailable", "Rate-limit service is temporarily unavailable.");
+		}
+		finally {
+			metrics.recordCheck(sample, rule.id(), outcome);
 		}
 
 		if (decision.allowed()) {

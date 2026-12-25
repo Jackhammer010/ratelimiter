@@ -1,5 +1,6 @@
 package io.jackhammer010.ratelimiter.web;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -36,8 +37,9 @@ public class RateLimiterWebConfiguration {
 			RateLimiter rateLimiter,
 			RateLimitRuleRegistry ruleRegistry,
 			KeyResolver keyResolver,
-			RateLimiterProperties properties) {
-		return new RateLimitInterceptor(rateLimiter, ruleRegistry, keyResolver, properties);
+			RateLimiterProperties properties,
+			MeterRegistry meterRegistry) {
+		return new RateLimitInterceptor(rateLimiter, ruleRegistry, keyResolver, properties, meterRegistry);
 	}
 
 	@Bean
@@ -45,7 +47,9 @@ public class RateLimiterWebConfiguration {
 		return new WebMvcConfigurer() {
 			@Override
 			public void addInterceptors(InterceptorRegistry registry) {
-				registry.addInterceptor(interceptor).addPathPatterns("/**");
+				registry.addInterceptor(interceptor)
+						.addPathPatterns("/**")
+						.excludePathPatterns("/actuator/**");
 			}
 		};
 	}

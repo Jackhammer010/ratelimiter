@@ -5,6 +5,12 @@ spring:
     redis:
       timeout: 250ms
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
+
 rate-limiter:
   failure-mode: fail-closed
   rules:

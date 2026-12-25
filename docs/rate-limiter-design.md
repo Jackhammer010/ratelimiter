@@ -72,6 +72,10 @@ Do not trust `X-Forwarded-For` or similar headers in the first version. Add forw
 
 Redis failures must not be silently treated as successful rate-limit checks. Provide a configurable fail-open/fail-closed policy, defaulting to fail-closed, and make failures observable. The Spring Redis command timeout defaults to 250 ms via `spring.data.redis.timeout` and is configurable through standard Spring configuration. This is an initial engineering default, not a measured SLA; deployments should tune it against their request deadline and Redis latency. Add a circuit breaker only if the initial timeout and policy boundary prove insufficient; Resilience4j can be evaluated later.
 
+## Metrics
+
+The MVC integration records rate-limit check counts by configured rule and outcome (`allowed`, `denied`, or `error`), check duration, and handled Redis failures by failure type and fail-open/fail-closed mode. Client identities, request paths, and exception messages are not metric labels. Actuator exposes the `health` and `metrics` endpoints for local inspection; these management endpoints are excluded from rate-limit enforcement and deployments must secure or restrict them according to their environment.
+
 ## Verification
 
 - Unit tests for the in-memory bucket: initial capacity, refill, exhaustion, no negative tokens, and time-boundary behavior.

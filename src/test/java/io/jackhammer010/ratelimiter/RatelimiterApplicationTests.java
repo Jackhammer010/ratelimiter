@@ -3,6 +3,7 @@ package io.jackhammer010.ratelimiter;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import org.junit.jupiter.api.Test;
@@ -60,5 +61,19 @@ class RatelimiterApplicationTests {
 				.andExpect(status().isOk());
 		mockMvc.perform(post("/api/other").with(remoteAddress))
 				.andExpect(status().isOk());
+	}
+
+	@Test
+	void exposesRateLimiterMetricsThroughActuator() throws Exception {
+		RequestPostProcessor remoteAddress = request -> {
+			request.setRemoteAddr("198.51.100.12");
+			return request;
+		};
+
+		mockMvc.perform(get("/api/other").with(remoteAddress))
+				.andExpect(status().isOk());
+		mockMvc.perform(get("/actuator/metrics/rate_limiter.checks").with(remoteAddress))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.name").value("rate_limiter.checks"));
 	}
 }
