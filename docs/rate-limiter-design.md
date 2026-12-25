@@ -1,100 +1,131 @@
-# Rate Limiter Design (Draft)
+# Rate Limiter: Design and Decisions
 
-## Status
+## Project status
 
-Approved baseline. Core, in-memory, Redis, YAML, and Spring MVC integration are in place.
+The first usable version is implemented: a framework-independent token-bucket contract, in-memory reference implementation, Redis-backed implementation, YAML policy configuration, Spring MVC enforcement, demo endpoints, Actuator metrics, and automated verification.
 
-## Goal
+The project is a single-module Spring Boot application with clear boundaries between the token-bucket core, Redis backend, and MVC integration. It demonstrates distributed enforcement alongside practical concerns such as configuration validation, failure handling, observability, and integration testing.
 
-Build a production-minded, Redis-backed token-bucket rate limiter for inbound Spring MVC requests. Start in the existing single Maven module with a small demo API; keep the design separable enough to extract a reusable starter later, once the API and integration boundaries have settled.
+## Goals and scope
 
-## Goals
+### Goals
 
-- Enforce per-client, per-rule request limits across application instances.
-- Make each Redis token-bucket operation atomic.
-- Return HTTP 429 with `Retry-After` when a configured limit is exceeded; do not expose quota/reset details to clients.
-- Allow rules and client-key resolution to be configured without coupling the algorithm to HTTP.
-- Keep core algorithm behavior unit-testable without Redis or Docker.
+- Enforce per-client, per-rule limits across application instances sharing Redis.
+- Make Redis refill and token consumption atomic.
+- Keep the token-bucket contract testable independently of Spring MVC and Redis.
+- Configure route policies through validated application YAML.
+- Define explicit HTTP behavior for denials and handled Redis connection/timeout failures.
+- Record useful operational metrics without high-cardinality or sensitive metric labels.
 
-## Non-goals for the first iteration
+### Out of scope
 
 - Authentication, API-key issuance, or identity management.
-- Multiple rate-limiting algorithms; sliding window is a later comparison.
-- Splitting the project into multiple Maven modules.
-- A general-purpose policy language or distributed configuration service.
-- Guaranteeing fairness or strict ordering between concurrent requests.
+- Trusting forwarded client headers without explicit trusted-proxy configuration.
+- Additional algorithms such as sliding windows.
+- A distributed policy control plane or general-purpose policy language.
+- A published, auto-configuring Spring Boot starter.
+- Strict fairness or ordering between concurrent requests.
 
-## Proposed structure and request flow
+## Architecture
 
-Keep the current project as one module. Separate responsibilities in packages rather than creating modules:
+The application is organized as one Maven module with distinct core, Redis, and web integration packages:
 
-1. A Spring MVC integration identifies the matched route and its YAML-configured rate-limit rule.
-2. A `KeyResolver` derives the client identity from the request. The first resolver uses the servlet request's remote address only.
-3. A `RateLimiter` evaluates the rule and identity, returning a typed decision.
-4. The Redis implementation executes one Lua script to refill, consume, and persist bucket state atomically.
-5. The MVC integration continues the request when allowed, or returns HTTP 429 with `Retry-After` when denied.
+1. The MVC interceptor selects a configured rule for a mapped handler request.
+2. A `KeyResolver` obtains the client identity; the current implementation uses the servlet remote address.
+3. The `RateLimiter` contract evaluates a composite rule/client key and returns a typed decision.
+4. The Redis implementation uses one Lua script to refill, consume, and persist bucket state atomically.
+5. The interceptor allows the request through, returns HTTP 429 on denial, or applies the configured policy for a handled Redis failure.
+6. Micrometer records the decision and evaluation duration at the MVC boundary.
 
-The in-memory implementation will exercise the same core contract and serve as the reference for algorithm tests; it is not the distributed production backend.
+The in-memory implementation follows the same core contract. It is a single-process reference and test backend, not a distributed alternative to Redis.
 
 ## Token-bucket semantics
 
-Each bucket has a capacity and a refill rate. Tokens refill smoothly in proportion to elapsed time, capped at capacity. A request costs a configured positive number of tokens (initially one), and its cost cannot exceed bucket capacity. The bucket starts full when first created. The initial implementation limits capacity and refill amount to at most 2^53 tokens so integer token counts remain exactly representable in its floating-point refill calculation. On each check:
+Each bucket has a capacity, a refill amount and period, and a per-request token cost. The bucket starts full. Tokens refill smoothly in proportion to elapsed time, capped at capacity. A request is allowed and deducted when the available balance covers its cost; otherwise it is denied without taking the balance below zero. The request cost defaults to one and cannot exceed capacity.
 
-- Refill according to elapsed time, capped at capacity.
-- Allow and deduct the request cost if enough tokens are available.
-- Otherwise deny without taking the bucket below zero.
-- Return the decision, whole remaining tokens (fractional tokens are rounded down for reporting), time until enough tokens are available, and time until the bucket is full. `resetAfter` is internal and is not sent to clients. Round a denied request's wait up to the nearest nanosecond; an allowed request has a zero retry duration.
+The implementation limits capacity and refill amount to `2^53` so integer quantities remain exactly representable in the floating-point refill calculation. Decisions contain the allow/deny result, whole remaining tokens (fractional tokens rounded down), retry duration, and time to full reset. Reset timing is internal and is not exposed to HTTP clients. An allowed decision has zero retry duration; denied wait time is rounded up to the implementation's time precision.
 
-The Redis implementation must use Redis server time, not application-node clocks. The refill calculation and token deduction must be atomic in Lua. Store the fractional token count, last-refill timestamp, and policy fingerprint in one hash key. The request key must be a composite of the stable rule identifier and client identity so different rules cannot share a bucket accidentally. The adapter stores a SHA-256 digest of that composite key instead of its raw value in Redis key names; this avoids verbatim exposure but is not encryption, and low-entropy identities may be guessed. Use Redis `TIME` with microsecond precision, rounding the configured refill period up to microseconds (making the effective period up to one microsecond longer) and denied retry time up to a microsecond. Expire inactive bucket keys after the time needed to refill to capacity plus a one-second safety margin.
+### Redis backend
 
-The in-memory implementation is thread-safe within one process and uses a monotonic clock. A bucket key must identify one stable policy; reusing a key with a different policy is rejected rather than silently resetting its quota. This reference implementation is not distributed and retains bucket entries for the process lifetime.
+- Uses Redis `TIME`, rather than application-node clocks, for refill calculations.
+- Executes refill, deduction, and persistence in one atomic Lua operation.
+- Stores fractional token balance, last-refill time, and a policy fingerprint in one hash key.
+- Builds bucket identity from the stable rule ID and client identity, preventing unrelated rules from sharing a bucket.
+- Uses a SHA-256 digest of the composite identity in Redis key names. This avoids storing the raw identity in the key name, but it is not encryption or anonymization; low-entropy identities may be guessed.
+- Uses microsecond time precision. The configured refill period is rounded up to microseconds, and denied retry duration is rounded up to that precision.
+- Expires inactive bucket keys after the time required to refill to capacity plus a one-second safety margin.
 
-## Rules and keys
+### In-memory backend
 
-Rules are expressed in application YAML and selected by HTTP method and Spring path pattern. The most-specific path wins; for equal path specificity, a narrower explicit method set wins. If specificity is still tied, the first rule in YAML order wins. A `/**` catch-all with no method restriction is required at startup; omitted methods match every method. Each rule contains a stable identifier, bucket capacity, refill amount and period, and optional request cost (default one). Requests without a mapped Spring handler are outside interceptor enforcement.
+The in-memory implementation is thread-safe within one process and uses a monotonic clock. A bucket key identifies one stable policy; reusing a key with a different policy is rejected instead of silently resetting its quota. Entries are retained for the process lifetime.
 
-Keep key resolution behind an interface. Initial resolver candidates:
+## Policy matching and identity
 
-- Client IP, derived from the servlet request's remote address. This is the initial default.
-- API key, read from a configured header (identity extraction only; not authentication).
+Rules are defined under `rate-limiter.rules` in application YAML. Each rule has a stable ID, Spring path pattern, optional HTTP method set, bucket capacity, refill amount and period, and optional request cost. Configuration is validated at startup.
 
-Do not trust `X-Forwarded-For` or similar headers in the first version. Add forwarded-header support only with explicit trusted-proxy configuration. IPv6 grouping policy and trusted-proxy configuration need review before the IP resolver is considered production-ready. Redis keys should include a stable rule identifier and a namespaced client identity; use Redis Cluster hash tags if a future operation needs related keys to share a slot.
+Rule selection is deterministic:
+
+1. The most-specific matching path wins.
+2. If path specificity ties, a narrower explicit method set wins.
+3. If specificity still ties, the first rule in YAML declaration order wins.
+
+Omitting `methods` matches every HTTP method. Startup requires an unrestricted `/**` catch-all.
+
+The current resolver uses `HttpServletRequest.getRemoteAddr()` directly. `X-Forwarded-For` and other forwarded headers are ignored. Proxy-aware identity requires a separately designed trusted-proxy boundary; IPv6 grouping also remains a deployment decision. The bucket key combines the selected rule ID with the resolved client identity.
 
 ## HTTP behavior
 
-- The first resolver uses `HttpServletRequest.getRemoteAddr()` only; forwarded headers are ignored.
-- The bucket key combines the stable rule ID and resolved client IP.
-- Allowed requests proceed without rate-limit headers.
-- Denied requests receive HTTP 429 with a generic problem response and `Retry-After`. The header is the calculated minimum wait rounded up to whole seconds, plus random jitter from zero to one second. No `RateLimit-*` or `X-RateLimit-*` quota/reset headers are sent.
-- Redis unavailability under fail-closed returns HTTP 503 with a generic response; fail-open allows the request. Backend exceptions are logged without including Redis details in the response.
+| Situation | Behavior |
+| --- | --- |
+| Request allowed | Continues to the handler without rate-limit headers |
+| Request denied | HTTP 429 with generic problem JSON, `Retry-After`, and `Cache-Control: no-store` |
+| Redis connection/command timeout with fail-closed | HTTP 503 with a generic response |
+| Redis connection/command timeout with fail-open | Request continues and a warning is logged |
 
-## Redis availability
+`Retry-After` is the calculated minimum wait rounded up to whole seconds, plus random jitter from zero to one second. No `RateLimit-*` or `X-RateLimit-*` quota/reset headers are emitted.
 
-Redis failures must not be silently treated as successful rate-limit checks. Provide a configurable fail-open/fail-closed policy, defaulting to fail-closed, and make failures observable. The Spring Redis command timeout defaults to 250 ms via `spring.data.redis.timeout` and is configurable through standard Spring configuration. This is an initial engineering default, not a measured SLA; deployments should tune it against their request deadline and Redis latency. Add a circuit breaker only if the initial timeout and policy boundary prove insufficient; Resilience4j can be evaluated later.
+Redis failure mode is configurable and defaults to `fail-closed`. The Spring Redis command timeout is configurable through `spring.data.redis.timeout`, with a demo default of 250 ms. This is an engineering starting point, not a measured SLA; deployments should tune it against their request deadlines and observed Redis latency.
 
-## Metrics
+Enforcement runs in the Spring MVC interceptor for mapped handlers. Requests without a mapped handler, including unresolved 404s, are outside this enforcement path.
 
-The MVC integration records rate-limit check counts by configured rule and outcome (`allowed`, `denied`, or `error`), check duration, and handled Redis failures by failure type and fail-open/fail-closed mode. Client identities, request paths, and exception messages are not metric labels. Actuator exposes the `health` and `metrics` endpoints for local inspection; these management endpoints are excluded from rate-limit enforcement and deployments must secure or restrict them according to their environment.
+## Metrics and management endpoints
 
-## Verification
+Metrics are recorded at the MVC boundary:
 
-- Unit tests for the in-memory bucket: initial capacity, refill, exhaustion, no negative tokens, and time-boundary behavior.
-- Redis integration tests for atomic behavior, refill, expiry, and concurrent requests, using Testcontainers.
-- MVC tests for rule matching, key resolution, allowed requests, 429/503 behavior, and `Retry-After`.
-- Keep unit tests runnable without Docker. Run Testcontainers-backed tests in an environment with Docker, including CI.
+- `rate_limiter.checks`: check count by configured rule and outcome (`allowed`, `denied`, or `error`).
+- `rate_limiter.check.duration`: check duration by configured rule and outcome.
+- `rate_limiter.backend.errors`: handled Redis connection/timeout failures by rule, failure type, and configured failure mode.
 
-## Phased delivery
+Client identities, request paths, and exception messages are not metric labels. Actuator exposes `health` and `metrics` for inspection; these management endpoints are excluded from rate-limit enforcement. The demo configuration does not authenticate Actuator endpoints, so deployments must secure or restrict them.
 
-1. Design, core contracts, in-memory bucket, Redis bucket, YAML rules, and MVC enforcement are implemented.
-2. Next: add metrics, benchmarks, and further operational hardening incrementally.
+## Verification and automation
 
-## Decisions confirmed for the first version
+The test suite covers:
 
-- Default client identity: direct remote IP; do not trust forwarded headers initially.
-- Rule attachment: YAML route matching.
-- Rule matching: most-specific path, then most-specific method set, then first YAML declaration; require unrestricted `/**` fallback.
-- Omitted rule methods match all methods.
-- Redis outage handling: configurable fail-open/fail-closed, default fail-closed; fail-closed responds with 503.
-- Client response: `Retry-After` on 429 only, with up to one second of jitter; no quota/reset headers.
-- Redis command timeout: configurable Spring property, default 250 ms.
-- First usable milestone: in-memory and Redis implementations plus a demo endpoint.
+- In-memory bucket initialization, refill, exhaustion, and time boundaries.
+- Redis behavior including atomic consumption, refill, expiry, policy mismatch, and concurrent requests, using Testcontainers.
+- MVC policy matching, key resolution, denial responses, failure modes, metric recording, and Actuator metric access.
+
+Run the complete suite with `./mvnw clean verify` (or `.\mvnw.cmd clean verify` on Windows). Docker is required for Redis integration tests.
+
+GitHub Actions runs verification for pull requests targeting `main` and supports manual dispatch with branch selection. There is no `push` event trigger. The workflow compiles and tests; it does not publish or deploy the application.
+
+## Current limitations and future evaluation
+
+- Direct-IP identity is not sufficient for all proxy, NAT, or IPv6 deployment scenarios.
+- Unmapped requests such as unresolved 404s are not rate limited by the MVC interceptor.
+- In-memory buckets are process-local and are retained until the process exits.
+- Redis key hashing is not encryption or identity anonymization.
+- No reproducible performance benchmark has been added yet; performance claims should wait for measured results and documented methodology.
+- A reusable Spring Boot starter, trusted-proxy or API-key identity, and further operational hardening should be considered only against concrete deployment requirements.
+
+## Decisions for the current version
+
+- One Maven module with separable core, Redis, and web integration packages.
+- Smooth-refill token bucket; Redis Lua plus Redis server time for distributed enforcement.
+- YAML route rules with most-specific path, then narrower method set, then declaration order; unrestricted `/**` fallback required.
+- Direct remote IP identity; forwarded headers are not trusted.
+- Configurable fail-open/fail-closed Redis behavior, defaulting to fail-closed and HTTP 503 for handled backend connection/timeouts.
+- HTTP 429 includes `Retry-After` with up to one second of jitter and no quota/reset headers.
+- Configurable Spring Redis timeout, with a 250 ms demo default.
+- Micrometer metrics with bounded labels that exclude client identity and request path.
