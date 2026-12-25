@@ -33,3 +33,7 @@ docker compose up -d redis
 ```
 
 Testcontainers integration tests require Docker.
+
+## Continuous integration
+
+GitHub Actions runs `clean verify` on pull requests targeting `main`. You can also run it manually from the Actions tab and select a branch. The workflow does not run on push events.
